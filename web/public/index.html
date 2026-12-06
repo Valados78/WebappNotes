@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#202a3a" />
+    <title>NoteLib — рабочее пространство</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">К содержимому</a>
+    <main id="welcome-view" class="entry-layout" hidden>
+      <section class="entry-window" aria-labelledby="welcome-title">
+        <h1 id="welcome-title">NoteLib</h1>
+        <p class="entry-description">Задачи отделов и рабочие заметки</p>
+        <div class="entry-actions">
+          <button class="primary wide" id="open-login" type="button">
+            Войти в систему
+          </button>
+          <button class="secondary wide" id="demo-entry" type="button" hidden>
+            Демонстрационный вход
+          </button>
+        </div>
+        <p class="form-error" id="welcome-error" role="alert"></p>
+      </section>
+    </main>
+    <main id="login-view" class="entry-layout" hidden>
+      <section class="entry-window login-box" aria-labelledby="login-title">
+        <button class="entry-back" id="back-to-welcome" type="button">
+          На начальную страницу
+        </button>
+        <h1 id="login-title">Вход в систему</h1>
+        <form id="login-form">
+          <label
+            >Email<input
+              name="email"
+              type="email"
+              autocomplete="username"
+              required
+              placeholder="name@company.ru" /></label
+          ><label
+            >Пароль<input
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              maxlength="30"
+          /></label>
+          <p class="form-error" id="login-error" role="alert"></p>
+          <button class="primary wide" type="submit">Войти</button>
+        </form>
+        <div id="demo-accounts" hidden>
+          <p class="demo-title">Демонстрационные роли</p>
+          <div class="demo-options">
+            <button data-demo="admin">
+              Администратор<span>Полное управление</span></button
+            ><button data-demo="employee">
+              Сотрудник<span>Статусы, сроки, обсуждения</span></button
+            ><button data-demo="viewer">
+              Наблюдатель<span>Только просмотр</span>
+            </button>
+          </div>
+          <p class="small muted">
+            Выберите роль, чтобы заполнить данные для входа.
+          </p>
+        </div>
+
+        <p class="login-help">
+          Для получения доступа обратитесь к администратору.
+        </p>
+      </section>
+    </main>
+    <div id="workspace" class="app-layout" hidden>
+      <button
+        class="sidebar-shade"
+        type="button"
+        tabindex="-1"
+        aria-label="Скрыть меню"
+        data-sidebar-toggle
+      ></button>
+      <aside class="sidebar" id="sidebar">
+        <button
+          class="sidebar-close"
+          type="button"
+          data-sidebar-toggle
+          aria-controls="sidebar"
+          aria-expanded="true"
+          aria-label="Свернуть меню"
+        >
+          ‹
+        </button>
+        <a class="wordmark" href="/"
+          >NoteLib<span>Рабочее пространство</span></a
+        >
+        <p class="nav-label">Команда</p>
+        <nav aria-label="Разделы">
+          <button data-view="tasks" class="nav-item">
+            <span class="nav-icon" aria-hidden="true">☷</span>Задачи<span
+              id="task-count"
+              class="nav-count"
+            ></span>
+          </button>
+          <button data-view="admin" class="nav-item" id="admin-nav" hidden>
+            <span class="nav-icon" aria-hidden="true">⚙</span>Управление
+          </button>
+          <button data-view="notes" class="nav-item">
+            <span class="nav-icon" aria-hidden="true">▤</span>Рабочие заметки
+          </button>
+        </nav>
+        <div class="sidebar-bottom">
+          <button
+            id="current-user"
+            class="profile-trigger"
+            type="button"
+            aria-label="Управление своим аккаунтом"
+          ></button>
+          <button id="logout" class="logout">Выйти из системы</button>
+        </div>
+      </aside>
+      <div class="workspace-body">
+        <header class="topbar">
+          <button
+            id="sidebar-toggle"
+            class="sidebar-toggle"
+            type="button"
+            data-sidebar-toggle
+            aria-controls="sidebar"
+            aria-expanded="true"
+            aria-label="Свернуть меню"
+          >
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              aria-hidden="true"
+            >
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <path d="M9 4v16" />
+            </svg></button
+          ><span id="breadcrumb">Команда / Задачи</span><span id="today"></span>
+        </header>
+        <main id="main" tabindex="-1">
+          <div id="page-content"></div>
+          <article
+            id="detail-panel"
+            class="task-page"
+            aria-label="Задача"
+            hidden
+          ></article>
+        </main>
+        <footer class="app-footer">
+          <span>NoteLib · Задачи и рабочие заметки</span
+          ><span id="role-caption"></span>
+        </footer>
+      </div>
+    </div>
+    <dialog id="editor"><div id="editor-body"></div></dialog>
+    <dialog id="note-group-picker" aria-labelledby="group-picker-title">
+      <div id="note-group-body"></div>
+    </dialog>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <div id="initial-loading" class="initial-loading">
+      Подключаем рабочее пространство…
+    </div>
+  </body>
+</html>

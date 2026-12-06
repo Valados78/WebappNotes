@@ -33,8 +33,62 @@ CREATE TABLE IF NOT EXISTS notes (
  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS job_title VARCHAR(150);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task','project'));
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS project_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL CHECK (project_id <> id);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id);
+CREATE TABLE IF NOT EXISTS task_members (
+ task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ PRIMARY KEY(task_id,user_id)
+);
+CREATE OR REPLACE FUNCTION track_task_dates() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='INSERT' THEN
+   IF NEW.status='in_progress' THEN NEW.started_at=now(); END IF;
+   IF NEW.status='completed' THEN NEW.completed_at=now(); END IF;
+ ELSE
+   IF NEW.status='in_progress' AND OLD.status IS DISTINCT FROM NEW.status THEN NEW.started_at=COALESCE(OLD.started_at,now()); END IF;
+   IF NEW.status='completed' AND OLD.status IS DISTINCT FROM NEW.status THEN NEW.completed_at=now(); END IF;
+   IF NEW.status<>'completed' THEN NEW.completed_at=NULL; END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER task_dates BEFORE INSERT OR UPDATE OF status ON tasks FOR EACH ROW EXECUTE FUNCTION track_task_dates();
+CREATE TABLE IF NOT EXISTS note_groups (
+ id SERIAL PRIMARY KEY,
+ name VARCHAR(100) NOT NULL CHECK(length(btrim(name))>0),
+ color TEXT NOT NULL CHECK(color IN ('red','green','blue')),
+ created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE notes ADD COLUMN IF NOT EXISTS group_id INTEGER REFERENCES note_groups(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS notes_group ON notes(group_id);
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK(role IN ('sysadmin','admin','employee','viewer'));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS temporary_password_expires_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data BYTEA;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ;
+ALTER TABLE note_groups ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+UPDATE note_groups SET owner_id=created_by WHERE owner_id IS NULL AND created_by IS NOT NULL;
+DROP INDEX IF EXISTS note_groups_name_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS note_groups_owner_name_unique ON note_groups(owner_id,lower(name));
+INSERT INTO note_groups(name,color,created_by,owner_id)
+ SELECT DISTINCT g.name,g.color,n.author_id,n.author_id FROM notes n JOIN note_groups g ON g.id=n.group_id
+ WHERE n.author_id IS NOT NULL AND g.owner_id IS DISTINCT FROM n.author_id
+ ON CONFLICT (owner_id,(lower(name))) DO NOTHING;
+UPDATE notes n SET group_id=personal.id FROM note_groups original,note_groups personal
+ WHERE n.group_id=original.id AND n.author_id IS NOT NULL AND personal.owner_id=n.author_id
+ AND lower(personal.name)=lower(original.name) AND original.owner_id IS DISTINCT FROM n.author_id;
 
--- Совместимость с напоминаниями первого этапа.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS is_private BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS comments_task_id ON comments(task_id,id);
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now();
+CREATE INDEX IF NOT EXISTS sessions_last_seen ON sessions(last_seen_at);
+
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS reminder_date DATE;
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS reminder_time TIME;
 ALTER TABLE notes ADD COLUMN IF NOT EXISTS email_reminder BOOLEAN NOT NULL DEFAULT FALSE;

@@ -9,7 +9,8 @@
     "test": "node --test --test-concurrency=1 test/*.test.js",
     "db:up": "docker compose up -d --wait db",
     "db:stop": "docker compose stop db",
-    "db:migrate": "node components/js/db/migrate.js"
+    "db:migrate": "node components/js/db/migrate.js",
+    "admin:create": "node components/js/db/create-admin.js"
   },
   "keywords": [],
   "author": "",
@@ -18,7 +19,14 @@
   "dependencies": {
     "dotenv": "^18.0.10",
     "express": "^5.2.1",
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "@zxcvbn-ts/core": "^4.3.0",
+    "@zxcvbn-ts/language-common": "^4.2.0",
+    "@zxcvbn-ts/language-en": "^4.1.2",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "multer": "^2.5.0",
+    "sharp": "^0.35.6"
   },
   "engines": {
     "node": ">=22"

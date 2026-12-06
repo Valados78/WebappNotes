@@ -3,63 +3,167 @@ require("dotenv").config({
   quiet: true,
 });
 const express = require("express");
+const helmet = require("helmet");
+const { rateLimit } = require("express-rate-limit");
 const path = require("node:path");
 const { pool, initialize } = require("./db");
+const {
+  hashPassword,
+  verifyPassword,
+  digest,
+  randomBytes,
+  needsRehash,
+} = require("./security");
+const { saveTask } = require("./work-items");
+const { visibleTask, taskAccessMiddleware } = require("./task-access");
+const { registerAccountRoutes } = require("./accounts");
+const http = require("node:http");
+const network = {
+  port: Number(process.env.PORT) || 3000,
+  host: process.env.HOST || "127.0.0.1",
+};
 const app = express();
+app.set("query parser", "simple");
+app.set(
+  "trust proxy",
+  process.env.TRUST_PROXY
+    ? process.env.TRUST_PROXY.split(",")
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : false,
+);
 app.disable("x-powered-by");
-app.use(express.json({ limit: "64kb" }));
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        "script-src": ["'self'"],
+        "script-src-attr": ["'none'"],
+        "style-src-attr": ["'none'"],
+        "object-src": ["'none'"],
+        "frame-ancestors": ["'none'"],
+        "form-action": ["'self'"],
+        "base-uri": ["'none'"],
+        "connect-src": ["'self'"],
+        "style-src": ["'self'"],
+        "img-src": ["'self'", "data:"],
+        "upgrade-insecure-requests": null,
+      },
+    },
+    strictTransportSecurity: process.env.NODE_ENV === "production",
+  }),
+);
+app.use(express.json({ limit: "64kb", inflate: false, strict: true }));
+app.use("/api", (req, res, next) => {
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    if (req.get("X-Requested-With") !== "NoteLib")
+      return res.status(403).json({ error: "Недопустимый источник запроса" });
+    const origin = req.get("Origin");
+    const allowed = [
+      "http://localhost:" + network.port,
+      "http://127.0.0.1:" + network.port,
+    ];
+    if (origin && !allowed.includes(origin))
+      return res.status(403).json({ error: "Недопустимый источник запроса" });
+  }
+  if (req.body === undefined) req.body = {};
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body))
+    return res.status(400).json({ error: "Ожидается объект JSON" });
+  res.set("Cache-Control", "no-store");
+  next();
+});
 const wrap = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const noteFields = `id,title,body,reminder_date AS date,to_char(reminder_time,'HH24:MI') AS time,
- email_reminder AS "emailReminder",reminder_email AS email,created_at AS "createdAt",legacy_status AS status`;
-function parseNote(body) {
-  if (!body || typeof body !== "object" || Array.isArray(body))
-    throw fail(400, "Ожидается объект заметки");
+const id = (value) => {
   if (
-    typeof body.title !== "string" ||
-    !body.title.trim() ||
-    body.title.trim().length > 200
+    (typeof value !== "string" && typeof value !== "number") ||
+    !/^[1-9]\d*$/.test(String(value))
   )
-    throw fail(400, "Название заметки должно содержать от 1 до 200 символов");
-  const date = body.date ?? null,
-    time = body.time ?? null;
+    throw fail(400, "Некорректный идентификатор");
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 2147483647)
+    throw fail(400, "Некорректный идентификатор");
+  return n;
+};
+const text = (value, label, max = 200, required = true) => {
+  if (typeof value !== "string") throw fail(400, "Некорректное поле: " + label);
+  const s = value.trim();
+  if ((required && !s) || s.length > max)
+    throw fail(
+      400,
+      label + ": от " + (required ? 1 : 0) + " до " + max + " символов",
+    );
+  return s;
+};
+const date = (value) => {
+  if (value === null || value === "") return null;
   if (
-    date !== null &&
-    (typeof date !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-      !Number.isFinite(Date.parse(date)) ||
-      new Date(date).toISOString().slice(0, 10) !== date)
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(value).toISOString().slice(0, 10) !== value
   )
     throw fail(400, "Укажите корректную дату");
-  if (
-    time !== null &&
-    (typeof time !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
-  )
-    throw fail(400, "Укажите корректное время");
-  if (
-    body.emailReminder !== undefined &&
-    typeof body.emailReminder !== "boolean"
-  )
-    throw fail(400, "Некорректный признак напоминания");
-  const emailReminder = body.emailReminder === true;
-  if (
-    emailReminder &&
-    (!date ||
-      !time ||
-      typeof body.email !== "string" ||
-      body.email.length > 200 ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email))
-  )
-    throw fail(400, "Для напоминания укажите дату, время и корректный email");
-  return {
-    title: body.title.trim(),
-    date,
-    time,
-    emailReminder,
-    email: emailReminder ? body.email.trim() : null,
-  };
-}
+  return value;
+};
+const optionalId = (value) =>
+  value === null || value === "" ? null : id(value);
+const enumValue = (value, values) => {
+  if (!values.includes(value)) throw fail(400, "Недопустимое значение");
+  return value;
+};
+const roles = ["sysadmin", "admin", "employee", "viewer"];
+const statuses = ["planned", "in_progress", "completed"];
+const publicUser =
+  "u.id,u.name,u.email,u.role,u.department_id,u.active,u.job_title,u.must_change_password,u.temporary_password_expires_at,u.avatar_updated_at,(u.avatar_data IS NOT NULL) AS has_avatar,d.name AS department";
+const cookieName =
+  process.env.COOKIE_SECURE === "true"
+    ? "__Host-notelib_session"
+    : "notelib_session";
+const cookieOptions = {
+  httpOnly: true,
+  sameSite: "strict",
+  secure: process.env.COOKIE_SECURE === "true",
+  path: "/",
+};
+app.use(
+  "/api",
+  wrap(async (req, res, next) => {
+    const raw = (req.headers.cookie || "")
+      .split(";")
+      .map((s) => s.trim())
+      .find((s) => s.startsWith(cookieName + "="));
+    if (raw) {
+      const token = raw.slice(cookieName.length + 1);
+      if (/^[a-f0-9]{64}$/.test(token)) {
+        const result = await pool.query(
+          "SELECT " +
+            publicUser +
+            " FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN departments d ON d.id=u.department_id WHERE s.token_hash=$1 AND s.expires_at>now() AND s.last_seen_at>now()-interval '30 minutes' AND u.active=true",
+          [digest(token)],
+        );
+        req.user = result.rows[0];
+        req.sessionHash = digest(token);
+        if (req.user)
+          await pool.query(
+            "UPDATE sessions SET last_seen_at=now() WHERE token_hash=$1 AND last_seen_at<now()-interval '5 minutes'",
+            [req.sessionHash],
+          );
+      }
+    }
+    next();
+  }),
+);
+const auth = (req, res, next) =>
+  req.user ? next() : res.status(401).json({ error: "Войдите в систему" });
+const allow =
+  (...values) =>
+  (req, res, next) =>
+    values.includes(req.user.role) ||
+    (req.user.role === "sysadmin" && values.includes("admin"))
+      ? next()
+      : res.status(403).json({ error: "Недостаточно прав для этого действия" });
 app.get(
   "/api/health",
   wrap(async (req, res) => {
@@ -67,140 +171,561 @@ app.get(
     res.json({ status: "ok", database: "PostgreSQL" });
   }),
 );
-app.get(
-  "/api/notes",
-  wrap(async (req, res) => {
-    const { rows } = await pool.query(
-      `SELECT ${noteFields} FROM notes ORDER BY created_at DESC,id DESC`,
-    );
-    res.json({ success: true, count: rows.length, notes: rows });
-  }),
-);
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  skipSuccessfulRequests: true,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { error: "Слишком много попыток. Попробуйте через 15 минут." },
+});
 app.post(
-  "/api/notes",
+  "/api/auth/login",
+  loginLimiter,
   wrap(async (req, res) => {
-    const note = parseNote(req.body);
+    const email = text(req.body.email, "Email", 200).toLowerCase();
+    const password = text(req.body.password, "Пароль", 30);
     const db = await pool.connect();
-    let created;
     try {
       await db.query("BEGIN");
-      created = (
-        await db.query(
-          `INSERT INTO notes(title,reminder_date,reminder_time,email_reminder,reminder_email) VALUES($1,$2,$3,$4,$5) RETURNING ${noteFields}`,
-          [note.title, note.date, note.time, note.emailReminder, note.email],
-        )
-      ).rows[0];
-      if (note.emailReminder)
-        await db.query(
-          "INSERT INTO note_notifications(note_id,email,title,message,reminder_date,reminder_time) VALUES($1,$2,$3,$4,$5,$6)",
-          [
-            created.id,
-            note.email,
-            `Напоминание: ${note.title}`,
-            `Не забудьте о: ${note.title}`,
-            note.date,
-            note.time,
-          ],
-        );
+      const result = await db.query(
+        "SELECT " +
+          publicUser +
+          ",u.password_hash FROM users u LEFT JOIN departments d ON d.id=u.department_id WHERE u.email=$1 FOR UPDATE OF u",
+        [email],
+      );
+      const user = result.rows[0];
+      const valid = await verifyPassword(
+        password,
+        user?.password_hash || dummyHash,
+      );
+      if (
+        !user ||
+        !user.active ||
+        !valid ||
+        (user.must_change_password &&
+          (!user.temporary_password_expires_at ||
+            new Date(user.temporary_password_expires_at) <= new Date()))
+      ) {
+        await db.query("ROLLBACK");
+        throw fail(401, "Неверный email или пароль");
+      }
+      if (needsRehash(user.password_hash))
+        await db.query("UPDATE users SET password_hash=$1 WHERE id=$2", [
+          await hashPassword(password),
+          user.id,
+        ]);
+      const token = randomBytes(32).toString("hex");
+      await db.query(
+        "DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'",
+      );
+      if (req.sessionHash)
+        await db.query("DELETE FROM sessions WHERE token_hash=$1", [
+          req.sessionHash,
+        ]);
+      await db.query(
+        "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES ($1,$2,now()+interval '12 hours')",
+        [digest(token), user.id],
+      );
       await db.query("COMMIT");
+      delete user.password_hash;
+      res
+        .cookie(cookieName, token, {
+          ...cookieOptions,
+          maxAge: 12 * 60 * 60 * 1000,
+        })
+        .json({ user });
     } catch (error) {
       await db.query("ROLLBACK");
       throw error;
     } finally {
       db.release();
     }
+  }),
+);
+app.post(
+  "/api/auth/logout",
+  auth,
+  wrap(async (req, res) => {
+    await pool.query("DELETE FROM sessions WHERE token_hash=$1", [
+      req.sessionHash,
+    ]);
+    res.clearCookie(cookieName, cookieOptions).json({ success: true });
+  }),
+);
+app.get("/api/auth/config", (req, res) =>
+  res.json({ demo: process.env.SEED_DEMO === "true" }),
+);
+app.get("/api/auth/me", auth, (req, res) => res.json({ user: req.user }));
+app.use("/api", auth);
+app.use("/api", (req, res, next) => {
+  if (
+    req.user.must_change_password &&
+    !["/account", "/account/password", "/account/avatar"].includes(req.path)
+  )
+    return res.status(403).json({
+      error: "Необходимо заменить временный пароль",
+      code: "PASSWORD_CHANGE_REQUIRED",
+    });
+  next();
+});
+app.use("/api", taskAccessMiddleware(pool, wrap, id));
+registerAccountRoutes(app, {
+  pool,
+  wrap,
+  allow,
+  id,
+  text,
+  optionalId,
+  publicUser,
+  cookieOptions,
+  cookieName,
+});
+app.get(
+  "/api/bootstrap",
+  wrap(async (req, res) => {
+    const [departments, people] = await Promise.all([
+      pool.query("SELECT * FROM departments ORDER BY name"),
+      pool.query(
+        "SELECT " +
+          "u.id,u.name,u.role,u.department_id,u.job_title,u.active,d.name AS department" +
+          " FROM users u LEFT JOIN departments d ON d.id=u.department_id WHERE u.active=true ORDER BY u.name",
+      ),
+    ]);
+    res.json({
+      user: req.user,
+      departments: departments.rows,
+      people: people.rows,
+    });
+  }),
+);
+const taskSelect =
+  "SELECT t.*,p.title AS project_title,COALESCE(p.is_private,false) AS project_is_private,ARRAY(SELECT user_id FROM task_members WHERE task_id=t.id) AS member_ids,d.name AS department,u.name AS assignee,(SELECT count(*)::int FROM comments c WHERE c.task_id=t.id) AS comment_count FROM tasks t LEFT JOIN departments d ON d.id=t.department_id LEFT JOIN users u ON u.id=t.assignee_id LEFT JOIN tasks p ON p.id=t.project_id";
+app.get(
+  "/api/tasks",
+  wrap(async (req, res) =>
+    res.json({
+      tasks: (
+        await req.taskDb.query(
+          taskSelect +
+            " WHERE " +
+            visibleTask("t", "$1") +
+            " ORDER BY t.created_at DESC,t.id DESC",
+          [req.user.id],
+        )
+      ).rows,
+    }),
+  ),
+);
+app.get(
+  "/api/tasks/:id",
+  wrap(async (req, res) => {
+    const task = (
+      await req.taskDb.query(taskSelect + " WHERE t.id=$1", [id(req.params.id)])
+    ).rows[0];
+    if (!task) throw fail(404, "Задача не найдена");
+    const comments = await req.taskDb.query(
+      "SELECT c.*,u.name AS author FROM comments c LEFT JOIN users u ON u.id=c.author_id WHERE task_id=$1 ORDER BY c.created_at,c.id",
+      [task.id],
+    );
+    const participants = await req.taskDb.query(
+      "SELECT u.id,u.name,u.job_title FROM users u WHERE u.id IN (SELECT user_id FROM task_members WHERE task_id=$1 UNION SELECT assignee_id FROM tasks WHERE id=$1 UNION SELECT created_by FROM tasks WHERE id=$1) ORDER BY u.name",
+      [task.id],
+    );
+    res.json({
+      task,
+      comments: comments.rows,
+      participants: participants.rows,
+    });
+  }),
+);
+async function taskFields(body, db) {
+  const fields = {
+    title: text(body.title, "Название"),
+    description: text(body.description, "Описание", 10000, false),
+    status: enumValue(body.status, statuses),
+    priority: enumValue(body.priority, ["low", "medium", "high"]),
+    deadline: date(body.deadline),
+    department_id: optionalId(body.department_id),
+    assignee_id: optionalId(body.assignee_id),
+  };
+  if (fields.assignee_id) {
+    const u = (
+      await db.query(
+        "SELECT id FROM users WHERE id=$1 AND active=true AND role<>'viewer'",
+        [fields.assignee_id],
+      )
+    ).rows[0];
+    if (!u)
+      throw fail(400, "Выберите активного исполнителя с правом редактирования");
+  }
+  return fields;
+}
+app.post(
+  "/api/tasks",
+  allow("admin"),
+  wrap(async (req, res) => {
+    const f = await taskFields(req.body, req.taskDb);
+    const result = await saveTask(
+      pool,
+      f,
+      req.body,
+      req.user.id,
+      null,
+      req.taskDb,
+    );
+    res.status(201).json(result);
+  }),
+);
+app.patch(
+  "/api/tasks/:id",
+  allow("admin", "employee"),
+  wrap(async (req, res) => {
+    const taskId = id(req.params.id);
+    let result;
+    if (["admin", "sysadmin"].includes(req.user.role)) {
+      const f = await taskFields(req.body, req.taskDb);
+      const saved = await saveTask(
+        pool,
+        f,
+        req.body,
+        req.user.id,
+        taskId,
+        req.taskDb,
+      );
+      result = { rowCount: 1, rows: [saved] };
+    } else {
+      if (
+        Object.keys(req.body).some(
+          (k) => !["status", "deadline"].includes(k),
+        ) ||
+        !Object.keys(req.body).length
+      )
+        throw fail(403, "Сотрудник может менять только статус и срок");
+      const status =
+        req.body.status === undefined
+          ? null
+          : enumValue(req.body.status, statuses);
+      const hasDeadline = Object.hasOwn(req.body, "deadline");
+      result = await req.taskDb.query(
+        "UPDATE tasks SET status=COALESCE($1,status),deadline=CASE WHEN $2 THEN $3::date ELSE deadline END,updated_at=now() WHERE id=$4 RETURNING id",
+        [
+          status,
+          hasDeadline,
+          hasDeadline ? date(req.body.deadline) : null,
+          taskId,
+        ],
+      );
+    }
+    if (!result.rowCount) throw fail(404, "Задача не найдена");
+    res.json(result.rows[0]);
+  }),
+);
+app.delete(
+  "/api/tasks/:id",
+  allow("admin"),
+  wrap(async (req, res) => {
+    if (
+      req.accessTask.kind === "project" &&
+      (
+        await req.taskDb.query(
+          "SELECT id FROM tasks WHERE project_id=$1 AND ($2 OR is_private) LIMIT 1",
+          [req.accessTask.id, req.accessTask.is_private],
+        )
+      ).rowCount
+    )
+      throw fail(
+        409,
+        "Сначала перенесите задачи закрытого проекта с сохранением ограничений доступа",
+      );
+    const r = await req.taskDb.query(
+      "DELETE FROM tasks WHERE id=$1 RETURNING id",
+      [id(req.params.id)],
+    );
+    if (!r.rowCount) throw fail(404, "Задача не найдена");
+    res.json({ success: true });
+  }),
+);
+app.post(
+  "/api/tasks/:id/comments",
+  allow("admin", "employee"),
+  wrap(async (req, res) => {
+    const taskId = id(req.params.id);
+    if (
+      !(await req.taskDb.query("SELECT id FROM tasks WHERE id=$1", [taskId]))
+        .rowCount
+    )
+      throw fail(404, "Задача не найдена");
+    const r = await req.taskDb.query(
+      "INSERT INTO comments(task_id,author_id,body,deadline) VALUES($1,$2,$3,$4) RETURNING id",
+      [
+        taskId,
+        req.user.id,
+        text(req.body.body, "Комментарий", 5000),
+        date(req.body.deadline),
+      ],
+    );
+    res.status(201).json(r.rows[0]);
+  }),
+);
+for (const method of ["patch", "delete"])
+  app[method]("/api/comments/:id", (req, res) =>
     res
-      .status(201)
-      .json({ success: true, message: "Заметка сохранена", note: created });
+      .status(403)
+      .json({ error: "Изменение и удаление комментариев недоступны" }),
+  );
+
+async function ownGroup(value, ownerId) {
+  if (value === undefined || value === null || value === "") return;
+  const r = await pool.query(
+    "SELECT id FROM note_groups WHERE id=$1 AND owner_id=$2",
+    [id(value), ownerId],
+  );
+  if (!r.rowCount) throw fail(400, "Группа не найдена");
+}
+app.get(
+  "/api/note-groups",
+  wrap(async (req, res) =>
+    res.json({
+      groups: (
+        await pool.query(
+          "SELECT id,name,color FROM note_groups WHERE owner_id=$1 ORDER BY lower(name),id",
+          [req.user.id],
+        )
+      ).rows,
+    }),
+  ),
+);
+app.post(
+  "/api/note-groups",
+  wrap(async (req, res) => {
+    const name = text(req.body.name, "Название группы", 100);
+    const color = enumValue(req.body.color, ["red", "green", "blue"]);
+    const group = (
+      await pool.query(
+        "INSERT INTO note_groups(name,color,created_by,owner_id) VALUES($1,$2,$3,$3) RETURNING id,name,color",
+        [name, color, req.user.id],
+      )
+    ).rows[0];
+    res.status(201).json({ group });
+  }),
+);
+app.get(
+  "/api/notes",
+  wrap(async (req, res) => {
+    const [notes, groups] = await Promise.all([
+      pool.query(
+        "SELECT n.*,u.name AS author,d.name AS department,g.name AS group_name,g.color AS group_color FROM notes n LEFT JOIN users u ON u.id=n.author_id LEFT JOIN departments d ON d.id=n.department_id LEFT JOIN note_groups g ON g.id=n.group_id WHERE n.author_id=$1 ORDER BY n.updated_at DESC,n.id DESC",
+        [req.user.id],
+      ),
+      pool.query(
+        "SELECT id,name,color FROM note_groups WHERE owner_id=$1 ORDER BY lower(name),id",
+        [req.user.id],
+      ),
+    ]);
+    res.json({ notes: notes.rows, groups: groups.rows });
+  }),
+);
+app.post(
+  "/api/notes",
+  wrap(async (req, res) => {
+    await ownGroup(req.body.group_id, req.user.id);
+    const r = await pool.query(
+      "INSERT INTO notes(title,body,author_id,department_id,group_id) VALUES($1,$2,$3,$4,$5) RETURNING id",
+      [
+        text(req.body.title, "Название"),
+        text(req.body.body, "Текст", 20000, false),
+        req.user.id,
+        optionalId(req.body.department_id),
+        req.body.group_id === undefined ? null : optionalId(req.body.group_id),
+      ],
+    );
+    res.status(201).json(r.rows[0]);
+  }),
+);
+app.patch(
+  "/api/notes/:id",
+  wrap(async (req, res) => {
+    const owned = await pool.query(
+      "SELECT id FROM notes WHERE id=$1 AND author_id=$2",
+      [id(req.params.id), req.user.id],
+    );
+    if (!owned.rowCount) throw fail(404, "Заметка не найдена или недоступна");
+    await ownGroup(req.body.group_id, req.user.id);
+    const keys = Object.keys(req.body);
+    if (
+      !keys.length ||
+      keys.some(
+        (k) => !["title", "body", "department_id", "group_id"].includes(k),
+      )
+    )
+      throw fail(400, "Недопустимые поля заметки");
+    const values = [id(req.params.id), req.user.id];
+    const sets = [];
+    for (const field of keys) {
+      let value;
+      if (field === "title") value = text(req.body.title, "Название");
+      else if (field === "body")
+        value = text(req.body.body, "Текст", 20000, false);
+      else value = optionalId(req.body[field]);
+      values.push(value);
+      sets.push(field + "=$" + values.length);
+    }
+    const r = await pool.query(
+      "UPDATE notes SET " +
+        sets.join(",") +
+        ",updated_at=now() WHERE id=$1 AND (author_id=$2) RETURNING id",
+      values,
+    );
+    if (!r.rowCount) throw fail(404, "Заметка не найдена или недоступна");
+    res.json({ success: true });
   }),
 );
 app.delete(
   "/api/notes/:id",
   wrap(async (req, res) => {
-    if (!/^[1-9]\d*$/.test(req.params.id) || Number(req.params.id) > 2147483647)
-      throw fail(400, "Некорректный идентификатор");
-    const result = await pool.query(
-      `DELETE FROM notes WHERE id=$1 RETURNING ${noteFields}`,
-      [req.params.id],
+    const r = await pool.query(
+      "DELETE FROM notes WHERE id=$1 AND (author_id=$2) RETURNING id",
+      [id(req.params.id), req.user.id],
     );
-    if (!result.rowCount) throw fail(404, "Заметка не найдена");
-    res.json({
-      success: true,
-      message: "Заметка удалена",
-      note: result.rows[0],
-    });
+    if (!r.rowCount) throw fail(404, "Заметка не найдена или недоступна");
+    res.json({ success: true });
   }),
 );
-app.get(
-  "/api/notifications",
+app.post(
+  "/api/departments",
+  allow("admin"),
   wrap(async (req, res) => {
-    const { rows } =
-      await pool.query(`SELECT id,note_id AS "noteId",email,title,message,reminder_date AS date,
-    to_char(reminder_time,'HH24:MI') AS time,created_at AS "createdAt",sent FROM note_notifications ORDER BY id DESC`);
-    res.json({ success: true, count: rows.length, notifications: rows });
+    const r = await pool.query(
+      "INSERT INTO departments(name) VALUES($1) RETURNING id",
+      [text(req.body.name, "Название отдела", 100)],
+    );
+    res.status(201).json(r.rows[0]);
   }),
 );
-app.use("/api", (req, res) => res.status(404).json({ error: "API не найден" }));
-app.get("/", (req, res) =>
-  res.sendFile(path.join(__dirname, "pages/main.html")),
+app.patch(
+  "/api/departments/:id",
+  allow("admin"),
+  wrap(async (req, res) => {
+    const r = await pool.query(
+      "UPDATE departments SET name=$1 WHERE id=$2 RETURNING id",
+      [text(req.body.name, "Название отдела", 100), id(req.params.id)],
+    );
+    if (!r.rowCount) throw fail(404, "Отдел не найден");
+    res.json(r.rows[0]);
+  }),
 );
-app.get("/app.js", (req, res) => res.sendFile(path.join(__dirname, "app.js")));
+app.delete(
+  "/api/departments/:id",
+  allow("admin"),
+  wrap(async (req, res) => {
+    const r = await pool.query(
+      "DELETE FROM departments WHERE id=$1 RETURNING id",
+      [id(req.params.id)],
+    );
+    if (!r.rowCount) throw fail(404, "Отдел не найден");
+    res.json({ success: true });
+  }),
+);
+app.use("/api", (req, res) =>
+  res.status(404).json({ error: "Маршрут не найден" }),
+);
 app.use(
-  express.static(path.join(__dirname, "pages"), {
+  express.static(path.join(__dirname, "../../public"), {
+    index: "index.html",
     dotfiles: "deny",
-    index: false,
+    fallthrough: true,
   }),
 );
-app.use((req, res) => res.status(404).send("Страница не найдена"));
+for (const page of [
+  "/notes.html",
+  "/notesList.html",
+  "/manage.html",
+  "/main.html",
+])
+  app.get(page, (req, res) =>
+    res.redirect(
+      page === "/notes.html" || page === "/notesList.html"
+        ? "/?view=notes"
+        : page === "/manage.html"
+          ? "/?view=admin"
+          : "/",
+    ),
+  );
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
-  const status =
-    error.type === "entity.too.large"
-      ? 413
-      : error.type === "entity.parse.failed"
-        ? 400
-        : error.status || 500;
+  if (error.type === "entity.parse.failed" || error instanceof URIError)
+    return res.status(400).json({ error: "Некорректный запрос" });
+  if (error.type === "entity.too.large")
+    return res.status(413).json({ error: "Слишком большой запрос" });
+  if (error.type === "encoding.unsupported")
+    return res
+      .status(415)
+      .json({ error: "Неподдерживаемая кодировка запроса" });
+  if (["57014", "55P03", "53300", "57P01"].includes(error.code))
+    return res
+      .set("Retry-After", "2")
+      .status(503)
+      .json({ error: "Сервер занят. Повторите позже." });
+  if (error.retryAfter) res.set("Retry-After", String(error.retryAfter));
+  if (
+    error.code === "23505" &&
+    error.constraint === "note_groups_owner_name_unique"
+  )
+    return res
+      .status(409)
+      .json({ error: "Группа с таким названием уже существует" });
+  if (error.code === "23503" && error.constraint?.includes("group_id"))
+    return res.status(400).json({
+      error: "Выбранная группа не существует. Обновите список групп.",
+    });
+  if (error.code === "23505")
+    return res
+      .status(409)
+      .json({ error: "Такой email или название уже существует" });
+  if (error.code === "23503")
+    return res
+      .status(400)
+      .json({ error: "Выбранный пользователь или отдел не существует" });
+  const status = error.status || 500;
   if (status >= 500)
-    console.error("Ошибка запроса:", error.code || "INTERNAL_ERROR");
-  res
-    .status(status)
-    .json({
-      error:
-        status >= 500
-          ? "Ошибка сервера"
-          : status === 413
-            ? "Слишком большой запрос"
-            : error.type === "entity.parse.failed"
-              ? "Некорректный JSON"
-              : error.message,
+    console.error("Ошибка сервера", {
+      requestId: res.get("X-Request-ID"),
+      code: error.code || "INTERNAL",
     });
-});
-async function start({
-  port = Number(process.env.PORT) || 3000,
-  host = process.env.HOST || "127.0.0.1",
-} = {}) {
-  await initialize();
-  return new Promise((resolve, reject) => {
-    const server = app.listen(port, host, () => resolve(server));
-    server.once("error", reject);
+  res.status(status).json({
+    error: status >= 500 ? "Ошибка сервера. Повторите попытку." : error.message,
   });
-}
-if (require.main === module) {
-  start()
-    .then((server) => {
-      console.log(
-        `NoteLib: http://localhost:${server.address().port} · PostgreSQL подключён`,
-      );
-      const shutdown = () => {
-        server.close(() => pool.end().then(() => process.exit(0)));
-        setTimeout(() => process.exit(1), 5000).unref();
-      };
-      process.once("SIGINT", shutdown);
-      process.once("SIGTERM", shutdown);
-    })
-    .catch((error) => {
-      console.error("Запуск не удался:", error.code || error.message);
-      pool.end().finally(() => process.exit(1));
+});
+let dummyHash;
+async function start() {
+  await initialize();
+  dummyHash = await hashPassword(randomBytes(24).toString("hex"));
+  const server = http.createServer(app);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(network.port, network.host, resolve);
+  });
+  console.log(
+    "NoteLib: http://localhost:" + network.port + " · PostgreSQL подключён",
+  );
+  const cleanup = setInterval(() => {
+    pool
+      .query(
+        "DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'",
+      )
+      .catch(() => console.error("Не удалось очистить сессии"));
+  }, 3600000);
+  cleanup.unref();
+  for (const signal of ["SIGINT", "SIGTERM"])
+    process.on(signal, () => {
+      server.close(() => pool.end().then(() => process.exit(0)));
     });
+  return server;
 }
+if (require.main === module)
+  start().catch((error) => {
+    console.error("Не удалось запустить NoteLib:", error.message);
+    pool.end().finally(() => process.exit(1));
+  });
 module.exports = { app, start };
