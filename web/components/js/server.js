@@ -17,6 +17,9 @@ const {
 const { saveTask } = require("./work-items");
 const { visibleTask, taskAccessMiddleware } = require("./task-access");
 const { registerAccountRoutes } = require("./accounts");
+const { registerAttachmentRoutes } = require("./attachments");
+const { registerChatRoutes, listMessages } = require("./task-chat");
+const { registerPluginRoutes } = require("./plugins");
 const http = require("node:http");
 const network = {
   port: Number(process.env.PORT) || 3000,
@@ -324,17 +327,15 @@ app.get(
       await req.taskDb.query(taskSelect + " WHERE t.id=$1", [id(req.params.id)])
     ).rows[0];
     if (!task) throw fail(404, "Задача не найдена");
-    const comments = await req.taskDb.query(
-      "SELECT c.*,u.name AS author FROM comments c LEFT JOIN users u ON u.id=c.author_id WHERE task_id=$1 ORDER BY c.created_at,c.id",
-      [task.id],
-    );
+    const chat = await listMessages(req.taskDb, task.id);
     const participants = await req.taskDb.query(
       "SELECT u.id,u.name,u.job_title FROM users u WHERE u.id IN (SELECT user_id FROM task_members WHERE task_id=$1 UNION SELECT assignee_id FROM tasks WHERE id=$1 UNION SELECT created_by FROM tasks WHERE id=$1) ORDER BY u.name",
       [task.id],
     );
     res.json({
       task,
-      comments: comments.rows,
+      comments: chat.messages,
+      chat_has_more: chat.has_more,
       participants: participants.rows,
     });
   }),
@@ -627,6 +628,9 @@ app.delete(
     res.json({ success: true });
   }),
 );
+registerChatRoutes(app, { wrap, allow, id, date });
+registerAttachmentRoutes(app, { pool, wrap, allow, id });
+registerPluginRoutes(app, { pool, wrap, allow, id });
 app.use("/api", (req, res) =>
   res.status(404).json({ error: "Маршрут не найден" }),
 );

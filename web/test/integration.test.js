@@ -30,12 +30,15 @@ async function request(
       "Content-Type": "application/json",
       "X-Requested-With": "NoteLib",
       ...(sessions[
-        role === "admin" && path.startsWith("/users") ? "sysadmin" : role
+        role === "admin" && (path.startsWith("/users") || path === "/plugins")
+          ? "sysadmin"
+          : role
       ]
         ? {
             Cookie:
               sessions[
-                role === "admin" && path.startsWith("/users")
+                role === "admin" &&
+                (path.startsWith("/users") || path === "/plugins")
                   ? "sysadmin"
                   : role
               ],
@@ -557,6 +560,673 @@ test("PostgreSQL: авторизация, права и сохранение д�
     });
   });
   await t.test(
+    "закрытые задачи: роли без обхода, вложения, отчёты, отзыв и гонки доступа",
+    async () => {
+      await require("./closed-tasks")({
+        request,
+        pool,
+        sessions,
+        fixtures,
+        tag,
+        taskData,
+        fixturePassword,
+      });
+    },
+  );
+  await t.test(
+    "чат задачи: текст, файлы, история, роли и закрытый доступ",
+    async () => {
+      await require("./task-chat")({
+        request,
+        pool,
+        sessions,
+        fixtures,
+        tag,
+        taskData,
+      });
+    },
+  );
+  await t.test(
+    "плагины: каталог, права, подключение, наследование, DOCX и N/A",
+    async () => {
+      const fs = require("fs");
+      const { unzipSync, strFromU8 } = require("fflate");
+      const catalog = await request("/plugins");
+      assert.equal(catalog.status, 200);
+      assert.equal(catalog.data.plugins.length, 1);
+      assert.equal(catalog.data.plugins[0].id, "docx-report");
+      assert.equal(
+        (await request("/plugins", "GET", undefined, "employee")).status,
+        403,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + taskId + "/plugins",
+            "GET",
+            undefined,
+            "viewer",
+          )
+        ).status,
+        403,
+      );
+      const member = await request("/users", "POST", {
+        name: "Участник отчёта",
+        email: tag + "-report@example.test",
+        password: fixturePassword,
+        role: "employee",
+        department_id: null,
+        job_title: "Инженер-программист",
+      });
+      assert.equal(member.status, 201);
+      fixtures.users.push(member.data.id);
+      assert.equal(
+        (await request("/users")).data.users.find(
+          (u) => u.id === member.data.id,
+        ).job_title,
+        "Инженер-программист",
+      );
+      const userRecord = (await request("/users")).data.users.find(
+        (u) => u.id === member.data.id,
+      );
+      assert.equal(
+        (
+          await request("/users/" + member.data.id, "PATCH", {
+            ...userRecord,
+            job_title: null,
+            active: true,
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await request("/users/" + member.data.id, "PATCH", {
+            ...userRecord,
+            active: true,
+          })
+        ).status,
+        200,
+      );
+      const projectData = {
+        ...taskData,
+        title: tag + " проект",
+        kind: "project",
+        member_ids: [member.data.id],
+        deadline: null,
+      };
+      const project = await request("/tasks", "POST", projectData);
+      assert.equal(project.status, 201);
+      fixtures.tasks.push(project.data.id);
+      const childData = {
+        ...taskData,
+        title: tag + " дочерняя задача",
+        project_id: project.data.id,
+        member_ids: [member.data.id],
+        deadline: null,
+      };
+      const child = await request("/tasks", "POST", childData);
+      assert.equal(child.status, 201);
+      fixtures.tasks.push(child.data.id);
+      const path = "/tasks/" + child.data.id + "/plugins/docx-report";
+      assert.equal(
+        (await request(path + "/actions/export", "POST", {})).status,
+        403,
+      );
+      assert.equal(
+        (await request(path, "PUT", { enabled: true }, "employee")).status,
+        403,
+      );
+      assert.equal(
+        (await request(path, "PUT", { enabled: "yes" })).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request("/tasks/" + child.data.id + "/plugins/unknown", "PUT", {
+            enabled: true,
+          })
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + project.data.id + "/plugins/docx-report",
+            "PUT",
+            { enabled: true },
+          )
+        ).status,
+        200,
+      );
+      const inherited = (
+        await request(
+          "/tasks/" + child.data.id + "/plugins",
+          "GET",
+          undefined,
+          "employee",
+        )
+      ).data.plugins[0];
+      assert.equal(inherited.inherited, true);
+      assert.equal(
+        (await request(path + "/actions/export", "POST", {}, "viewer")).status,
+        403,
+      );
+      async function report(target, role = "employee") {
+        const r = await fetch(
+          "http://127.0.0.1:3199/api/tasks/" +
+            target +
+            "/plugins/docx-report/actions/export",
+          {
+            method: "POST",
+            headers: { Cookie: sessions[role], "X-Requested-With": "NoteLib" },
+          },
+        );
+        assert.equal(r.status, 200);
+        assert.match(r.headers.get("content-type"), /wordprocessingml/);
+        assert.match(r.headers.get("content-disposition"), /\.docx/);
+        const bytes = Buffer.from(await r.arrayBuffer());
+        const files = unzipSync(bytes);
+        assert.ok(files["[Content_Types].xml"]);
+        return { xml: strFromU8(files["word/document.xml"]), bytes };
+      }
+      const initial = await report(child.data.id);
+      assert.match(initial.xml, /Инженер-программист/);
+      assert.ok(initial.xml.includes("N/A"));
+      assert.ok(initial.xml.includes(tag + " дочерняя задача"));
+      assert.ok(initial.xml.includes(tag + " проект"));
+      if (process.env.DOCX_QA_DIR) {
+        fs.mkdirSync(process.env.DOCX_QA_DIR, { recursive: true });
+        fs.writeFileSync(
+          require("path").join(process.env.DOCX_QA_DIR, "task-report.docx"),
+          initial.bytes,
+        );
+      }
+      assert.equal(
+        (await request(path, "PUT", { enabled: false })).status,
+        200,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + child.data.id + "/plugins",
+            "GET",
+            undefined,
+            "employee",
+          )
+        ).data.plugins.length,
+        0,
+      );
+      assert.equal(
+        (await request(path + "/actions/export", "POST", {})).status,
+        403,
+      );
+      assert.equal((await request(path, "PUT", { enabled: null })).status, 200);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + child.data.id + "/plugins",
+            "GET",
+            undefined,
+            "employee",
+          )
+        ).data.plugins[0].inherited,
+        true,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + child.data.id,
+            "PATCH",
+            { status: "in_progress" },
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + child.data.id,
+            "PATCH",
+            { status: "completed" },
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      const finished = (await request("/tasks/" + child.data.id)).data.task;
+      assert.ok(finished.started_at);
+      assert.ok(finished.completed_at);
+      const projectReport = await report(project.data.id);
+      assert.match(projectReport.xml, /Задачи проекта/);
+      assert.ok(projectReport.xml.includes(childData.title));
+      if (process.env.DOCX_QA_DIR)
+        fs.writeFileSync(
+          require("path").join(process.env.DOCX_QA_DIR, "project-report.docx"),
+          projectReport.bytes,
+        );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + child.data.id,
+            "PATCH",
+            { status: "planned" },
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (await request("/tasks/" + child.data.id)).data.task.completed_at,
+        null,
+      );
+      assert.equal(
+        (
+          await request("/tasks/" + project.data.id, "PATCH", {
+            ...projectData,
+            kind: "task",
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request("/tasks", "POST", {
+            ...taskData,
+            project_id: child.data.id,
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request("/tasks", "POST", {
+            ...taskData,
+            member_ids: [2147483647],
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request("/tasks", "POST", {
+            ...taskData,
+            member_ids: [member.data.id, member.data.id],
+          })
+        ).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + project.data.id + "/plugins/docx-report",
+            "PUT",
+            { enabled: false },
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (await request(path + "/actions/export", "POST", {})).status,
+        403,
+      );
+      assert.equal((await request(path, "PUT", { enabled: true })).status, 200);
+      await report(child.data.id);
+    },
+  );
+
+  await t.test(
+    "вложения: форматы, 10 МБ, права, разделы, завершение и каскадное удаление",
+    async () => {
+      const { Document, Packer, Paragraph } = require("docx");
+      const CFB = require("cfb");
+      const { zipSync, strToU8 } = require("fflate");
+      const { validateFile } = require("../components/js/file-validation");
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      let position = 8;
+      while (position + 12 <= png.length) {
+        const size = png.readUInt32BE(position);
+        png.writeUInt32BE(
+          require("zlib").crc32(
+            png.subarray(position + 4, position + 8 + size),
+          ),
+          position + 8 + size,
+        );
+        position += size + 12;
+      }
+      const docx = await Packer.toBuffer(
+        new Document({
+          sections: [{ children: [new Paragraph("Техническое задание")] }],
+        }),
+      );
+      const cfb = CFB.utils.cfb_new();
+      const word = Buffer.alloc(64);
+      word.writeUInt16LE(0xa5ec);
+      CFB.utils.cfb_add(cfb, "WordDocument", word);
+      const doc = Buffer.from(CFB.write(cfb, { type: "buffer" }));
+      function pdf(target = 0) {
+        let padding = 0,
+          result;
+        for (let i = 0; i < 5; i++) {
+          let out =
+            "%PDF-1.4\n" + (padding ? "%" + "x".repeat(padding) + "\n" : "");
+          const offsets = [0];
+          for (const [index, content] of [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+          ].entries()) {
+            offsets.push(out.length);
+            out += index + 1 + " 0 obj\n" + content + "\nendobj\n";
+          }
+          const xref = out.length;
+          out +=
+            "xref\n0 4\n0000000000 65535 f \n" +
+            offsets
+              .slice(1)
+              .map((n) => String(n).padStart(10, "0") + " 00000 n \n")
+              .join("") +
+            "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n" +
+            xref +
+            "\n%%EOF\n";
+          result = Buffer.from(out);
+          if (!target || result.length === target) break;
+          padding += target - result.length;
+          if (padding < 0) throw Error("Invalid PDF fixture size");
+        }
+        return result;
+      }
+      assert.equal(
+        validateFile({ originalname: "test.png", buffer: png }).contentType,
+        "image/png",
+      );
+      const created = await request("/tasks", "POST", {
+        ...taskData,
+        title: tag + " вложения",
+        status: "planned",
+      });
+      assert.equal(created.status, 201);
+      const target = created.data.id;
+      fixtures.tasks.push(target);
+      async function upload(
+        name,
+        bytes,
+        role = "admin",
+        description = "",
+        extra = null,
+      ) {
+        const form = new FormData();
+        if (bytes !== null) form.append("file", new Blob([bytes]), name);
+        form.append("description", description);
+        if (extra) form.append("section", extra);
+        const r = await fetch(
+          "http://127.0.0.1:3199/api/tasks/" + target + "/attachments",
+          {
+            method: "POST",
+            headers: {
+              Cookie: sessions[role] || "",
+              "X-Requested-With": "NoteLib",
+            },
+            body: form,
+          },
+        );
+        return { status: r.status, data: await r.json() };
+      }
+      const official = await upload(
+        "Положение.PNG",
+        png,
+        "admin",
+        "Основной документ",
+      );
+      assert.equal(official.status, 201);
+      const result = await upload(
+        "result.png",
+        png,
+        "employee",
+        "Результат работы",
+      );
+      assert.equal(result.status, 201);
+      for (const [name, bytes] of [
+        ["terms.docx", docx],
+        ["legacy.doc", doc],
+        ["document.pdf", pdf()],
+      ])
+        assert.equal((await upload(name, bytes)).status, 201, name);
+      const limit = 10 * 1024 * 1024;
+      const large = pdf(limit);
+      assert.equal(large.length, limit);
+      assert.equal(
+        (await upload("boundary.pdf", large, "admin", "x".repeat(300))).status,
+        201,
+      );
+      const files = (
+        await request(
+          "/tasks/" + target + "/attachments",
+          "GET",
+          undefined,
+          "viewer",
+        )
+      ).data.attachments;
+      assert.equal(
+        files.find((f) => f.id === official.data.id).section,
+        "official",
+      );
+      assert.equal(
+        files.find((f) => f.id === result.data.id).section,
+        "results",
+      );
+      assert.equal(
+        files.find((f) => f.id === official.data.id).filename,
+        "Положение.PNG",
+      );
+      assert.equal(files[0].content, undefined);
+      const fileUrl =
+        "http://127.0.0.1:3199/api/tasks/" +
+        target +
+        "/attachments/" +
+        official.data.id +
+        "/download";
+      const downloaded = await fetch(fileUrl, {
+        headers: { Cookie: sessions.viewer },
+      });
+      assert.equal(downloaded.status, 200);
+      assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), png);
+      assert.match(downloaded.headers.get("content-disposition"), /attachment/);
+      const preview = await fetch(fileUrl + "?preview=1", {
+        headers: { Cookie: sessions.viewer },
+      });
+      assert.equal(preview.status, 200);
+      assert.equal(preview.headers.get("content-type"), "image/png");
+      assert.equal((await upload("forbidden.png", png, "viewer")).status, 403);
+      assert.equal((await upload("noauth.png", png, "none")).status, 401);
+      assert.equal((await upload("code.exe", png)).status, 400);
+      assert.equal(
+        (await upload("fake.pdf", Buffer.from("not a pdf"))).status,
+        400,
+      );
+      assert.equal(
+        (await upload("fake.png", Buffer.from("not an image"))).status,
+        400,
+      );
+      assert.equal((await upload("fake.docx", png)).status, 400);
+      assert.equal((await upload("fake.doc", png)).status, 400);
+      assert.equal((await upload("empty.pdf", Buffer.alloc(0))).status, 400);
+      assert.equal(
+        (await upload("large.pdf", Buffer.alloc(limit + 1))).status,
+        413,
+      );
+      assert.equal(
+        (await upload("long.pdf", pdf(), "admin", "x".repeat(301))).status,
+        400,
+      );
+      assert.equal(
+        (await upload("spoof.pdf", pdf(), "employee", "", "official")).status,
+        400,
+      );
+      const bomb = zipSync({
+        "[Content_Types].xml": strToU8("types"),
+        "word/document.xml": new Uint8Array(2 * 1024 * 1024 + 1),
+      });
+      assert.equal((await upload("bomb.docx", bomb)).status, 400);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + official.data.id,
+            "DELETE",
+            undefined,
+            "employee",
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + result.data.id,
+            "DELETE",
+            undefined,
+            "viewer",
+          )
+        ).status,
+        403,
+      );
+      const other = await request("/users", "POST", {
+        name: "Другой сотрудник",
+        email: tag + "-other@example.test",
+        password: fixturePassword,
+        role: "employee",
+        department_id: null,
+      });
+      assert.equal(other.status, 201);
+      fixtures.users.push(other.data.id);
+      const login = await request(
+        "/auth/login",
+        "POST",
+        { email: tag + "-other@example.test", password: fixturePassword },
+        "none",
+      );
+      sessions.other = login.cookie.split(";")[0];
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + result.data.id,
+            "DELETE",
+            undefined,
+            "other",
+          )
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + result.data.id,
+            "DELETE",
+            undefined,
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      const nextResult = await upload("new-result.pdf", pdf(), "employee");
+      assert.equal(nextResult.status, 201);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + nextResult.data.id,
+            "DELETE",
+          )
+        ).status,
+        200,
+      );
+      const locked = await upload("locked-result.png", png, "employee");
+      assert.equal(locked.status, 201);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target,
+            "PATCH",
+            { status: "completed" },
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      assert.equal((await upload("locked.pdf", pdf())).status, 409);
+      assert.equal((await upload("locked.pdf", pdf(), "employee")).status, 409);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + official.data.id,
+            "DELETE",
+          )
+        ).status,
+        409,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + locked.data.id,
+            "DELETE",
+            undefined,
+            "employee",
+          )
+        ).status,
+        409,
+      );
+      assert.equal(
+        (await fetch(fileUrl, { headers: { Cookie: sessions.viewer } })).status,
+        200,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" +
+              taskId +
+              "/attachments/" +
+              official.data.id +
+              "/download",
+          )
+        ).status,
+        404,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target,
+            "PATCH",
+            { status: "in_progress" },
+            "employee",
+          )
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + target + "/attachments/" + official.data.id,
+            "DELETE",
+          )
+        ).status,
+        200,
+      );
+      assert.equal((await request("/tasks/" + target, "DELETE")).status, 200);
+      assert.equal(
+        (
+          await pool.query("SELECT id FROM task_attachments WHERE task_id=$1", [
+            target,
+          ])
+        ).rowCount,
+        0,
+      );
+    },
+  );
+
+  await t.test(
     "личные группы: цвета, принадлежность, одинаковые названия у разных пользователей",
     async () => {
       const groupIds = [];
@@ -729,6 +1399,10 @@ test("PostgreSQL: авторизация, права и сохранение д�
         403,
       );
       assert.equal(
+        (await request("/plugins", "GET", undefined, "regular_admin")).status,
+        403,
+      );
+      assert.equal(
         (await request("/users", "POST", { name: "X" }, "employee")).status,
         403,
       );
@@ -745,6 +1419,17 @@ test("PostgreSQL: авторизация, права и сохранение д�
       );
       assert.equal(task.status, 201);
       fixtures.tasks.push(task.data.id);
+      assert.equal(
+        (
+          await request(
+            "/tasks/" + task.data.id + "/plugins/docx-report",
+            "PUT",
+            { enabled: true },
+            "sysadmin",
+          )
+        ).status,
+        200,
+      );
       assert.equal(
         (
           await request(

@@ -104,3 +104,38 @@ CREATE INDEX IF NOT EXISTS note_notifications_note ON note_notifications(note_id
 CREATE TABLE IF NOT EXISTS app_migrations (
  name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS task_plugins (
+ task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ plugin_id TEXT NOT NULL,
+ enabled BOOLEAN NOT NULL,
+ installed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ PRIMARY KEY(task_id,plugin_id)
+);
+
+CREATE TABLE IF NOT EXISTS task_attachments (
+ id SERIAL PRIMARY KEY,
+ task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+ section TEXT NOT NULL CHECK(section IN ('official','results')),
+ filename VARCHAR(200) NOT NULL,
+ content_type TEXT NOT NULL,
+ description VARCHAR(300) NOT NULL DEFAULT '',
+ size INTEGER NOT NULL CHECK(size>0 AND size<=10485760),
+ content BYTEA NOT NULL CHECK(octet_length(content)>0 AND octet_length(content)<=10485760),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ CHECK(size=octet_length(content))
+);
+
+CREATE TABLE IF NOT EXISTS chat_attachments (
+ id SERIAL PRIMARY KEY,
+ message_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+ filename VARCHAR(200) NOT NULL,
+ content_type TEXT NOT NULL CHECK(content_type IN ('image/jpeg','text/plain; charset=utf-8','application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+ size INTEGER NOT NULL CHECK(size>0 AND size<=10485760),
+ content BYTEA NOT NULL CHECK(octet_length(content)=size),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS attachments_task ON task_attachments(task_id,section,created_at);
+CREATE INDEX IF NOT EXISTS chat_attachments_message ON chat_attachments(message_id);

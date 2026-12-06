@@ -114,6 +114,7 @@ const send = (url, method, body) =>
 function showLogin() {
   document.body.style.overflow = "";
   $(".workspace-body").inert = false;
+  state.chat = null;
   document.title = "NoteLib — рабочее пространство";
   Object.assign(state, {
     query: "",
@@ -168,9 +169,15 @@ async function loadData() {
     noteGroups: notes.groups || [],
   });
   if (isSystem()) {
-    state.users = (await api("/users")).users;
+    const [people, catalog] = await Promise.all([
+      api("/users"),
+      api("/plugins"),
+    ]);
+    state.users = people.users;
+    state.catalog = catalog.plugins;
   } else {
     state.users = [];
+    state.catalog = [];
   }
 }
 async function enter() {
@@ -319,7 +326,11 @@ async function openTask(id) {
   panel.innerHTML =
     '<div class="detail-head"><span>Задача</span><a class="secondary" href="/?view=tasks" data-action="back-to-list">К списку всех задач</a></div><div class="detail-content muted">Загружаем задачу…</div>';
   try {
-    const data = await api("/tasks/" + id);
+    const [data, files] = await Promise.all([
+      api("/tasks/" + id),
+      api("/tasks/" + id + "/attachments"),
+    ]);
+    data.attachments = files.attachments;
     if (state.detailVersion !== version || state.selected !== Number(id))
       return;
     renderDetail(data);
@@ -331,12 +342,18 @@ async function openTask(id) {
       panel.innerHTML = `<div class="detail-head"><span>Задача</span><a class="secondary" href="/?view=tasks" data-action="back-to-list">К списку всех задач</a></div><div class="detail-content form-error">${esc(e.message)}</div>`;
   }
 }
-function renderDetail({ task: t, comments, participants = [] }) {
+function renderDetail({
+  task: t,
+  comments,
+  participants = [],
+  attachments = [],
+  chat_has_more = false,
+}) {
   document.title = t.title + " — NoteLib";
   $("#breadcrumb").textContent =
     "Команда / " + (t.kind === "project" ? "Проект" : "Задача") + " #" + t.id;
   $("#detail-panel").innerHTML =
-    `<div class="detail-head"><span>${t.kind === "project" ? "Проект" : "Задача"} #${t.id}</span><a class="secondary" href="/?view=tasks" data-action="back-to-list">К списку всех задач</a></div><div class="detail-content">${statusBadge(t)}${t.is_private || t.project_is_private ? '<span class="privacy-label">Закрытый доступ</span>' : ""}<h1 class="detail-title">${esc(t.title)}</h1><p class="prose">${esc(t.description || "Описание не добавлено.")}</p>${t.project_id ? `<p class="project-reference">Проект: <a class="text-button" href="/?task=${t.project_id}" target="_blank" rel="noopener">${esc(t.project_title)}</a></p>` : ""}<div class="detail-fields"><div><span class="field-title">Исполнитель</span><span class="field-value">${esc(t.assignee || "Не назначен")}</span></div><div><span class="field-title">Отдел</span><span class="field-value">${esc(t.department || "Без отдела")}</span></div><div><span class="field-title">Срок выполнения</span><span class="field-value deadline ${isLate(t) ? "late" : ""}">${date(t.deadline)}</span></div><div><span class="field-title">Приоритет</span><span class="field-value">${priorityNames[t.priority]}</span></div></div>${isAdmin() ? `<div class="detail-actions"><button class="secondary" data-action="edit-task" data-id="${t.id}">Редактировать</button><button class="danger" data-action="delete-task" data-id="${t.id}">Удалить задачу</button></div>` : ""}${canWrite() ? `<form id="task-progress-form" class="detail-update" data-id="${t.id}"><label>Статус<select name="status">${options(statusNames, t.status)}</select></label><label>Срок<input type="date" name="deadline" value="${day(t.deadline)}"></label><p class="form-error" role="alert"></p><button class="secondary" type="submit">Сохранить статус и срок</button></form>` : ""}${renderComments(t, comments)}</div>`;
+    `<div class="detail-head"><span>${t.kind === "project" ? "Проект" : "Задача"} #${t.id}</span><a class="secondary" href="/?view=tasks" data-action="back-to-list">К списку всех задач</a></div><div class="detail-content">${statusBadge(t)}${t.is_private || t.project_is_private ? '<span class="privacy-label">Закрытый доступ</span>' : ""}<h1 class="detail-title">${esc(t.title)}</h1><div class="detail-actions">${canWrite() ? `<button class="secondary" data-action="open-plugins" data-id="${t.id}">Плагины</button>` : ""}</div><p class="prose">${esc(t.description || "Описание не добавлено.")}</p>${t.project_id ? `<p class="project-reference">Проект: <a class="text-button" href="/?task=${t.project_id}" target="_blank" rel="noopener">${esc(t.project_title)}</a></p>` : ""}<div class="detail-fields"><div><span class="field-title">Исполнитель</span><span class="field-value">${esc(t.assignee || "Не назначен")}</span></div><div><span class="field-title">Отдел</span><span class="field-value">${esc(t.department || "Без отдела")}</span></div><div><span class="field-title">Срок выполнения</span><span class="field-value deadline ${isLate(t) ? "late" : ""}">${date(t.deadline)}</span></div><div><span class="field-title">Приоритет</span><span class="field-value">${priorityNames[t.priority]}</span></div></div>${isAdmin() ? `<div class="detail-actions"><button class="secondary" data-action="edit-task" data-id="${t.id}">Редактировать</button><button class="danger" data-action="delete-task" data-id="${t.id}">Удалить задачу</button></div>` : ""}${canWrite() ? `<form id="task-progress-form" class="detail-update" data-id="${t.id}"><label>Статус<select name="status">${options(statusNames, t.status)}</select></label><label>Срок<input type="date" name="deadline" value="${day(t.deadline)}"></label><p class="form-error" role="alert"></p><button class="secondary" type="submit">Сохранить статус и срок</button></form>` : ""}${renderTaskChat(t, comments, chat_has_more)}</div>`;
   const participantSection = document.createElement("section");
   participantSection.className = "participant-section";
   participantSection.innerHTML =
@@ -381,7 +398,13 @@ function renderDetail({ task: t, comments, participants = [] }) {
         : '<p class="muted small">Вложенных задач пока нет.</p>');
     participantSection.after(section);
   }
-  state.detail = { task: t, comments, participants };
+  const attachmentArea = document.createElement("section");
+  attachmentArea.className = "attachments-area";
+  attachmentArea.innerHTML = renderAttachments(t, attachments);
+  $("#task-chat").before(attachmentArea);
+  state.detail = { task: t, comments, participants, attachments };
+  state.chat = { taskId: t.id, messages: comments, hasMore: chat_has_more };
+  paintChat(true);
 }
 
 const noteCanEdit = (note) => note.author_id === state.user.id;
@@ -432,8 +455,8 @@ function renderNotes() {
 
 function renderAdmin() {
   if (!isSystem()) return;
-  const tabs = { users: "Аккаунты", departments: "Отделы" };
-  const header = `<div class="page-heading"><div><h1>Управление</h1><p>Учётные записи, роли и отделы.</p></div>${state.tab === "users" ? '<button class="primary" data-action="new-user">Создать пользователя</button>' : state.tab === "departments" ? '<button class="primary" data-action="new-department">Добавить отдел</button>' : ""}</div><div class="admin-tabs">${Object.entries(
+  const tabs = { users: "Аккаунты", plugins: "Плагины", departments: "Отделы" };
+  const header = `<div class="page-heading"><div><h1>Управление</h1><p>Учётные записи, роли и каталог расширений приложения.</p></div>${state.tab === "users" ? '<button class="primary" data-action="new-user">Создать пользователя</button>' : state.tab === "departments" ? '<button class="primary" data-action="new-department">Добавить отдел</button>' : ""}</div><div class="admin-tabs">${Object.entries(
     tabs,
   )
     .map(
@@ -442,7 +465,9 @@ function renderAdmin() {
     )
     .join("")}</div>`;
   let content = "";
-  if (state.tab === "departments")
+  if (state.tab === "plugins")
+    content = `<p class="muted">Все доступные плагины. Добавление новых расширений через интерфейс появится позже.</p><button class="secondary plugin-placeholder" disabled>Добавить плагин — скоро</button>${(state.catalog || []).map((p) => `<section class="plugin-entry"><h2>${esc(p.name)}</h2><p>${esc(p.description)}</p><p class="small muted">Версия ${esc(p.version)}</p></section>`).join("")}`;
+  else if (state.tab === "departments")
     content = `<div class="table-wrap">${state.departments.map((d) => `<div class="department-row"><strong>${esc(d.name)}</strong><div class="inline-actions"><button class="quiet" data-action="edit-department" data-id="${d.id}">Изменить</button><button class="quiet" data-action="delete-department" data-id="${d.id}">Удалить</button></div></div>`).join("") || '<div class="empty">Отделы пока не добавлены.</div>'}</div>`;
   else
     content = `<div class="table-wrap"><table class="accounts-table"><thead><tr><th>Пользователь</th><th>Отдел</th><th>Роль</th><th>Доступ</th><th>Действия</th></tr></thead><tbody>${state.users.map((u) => `<tr><td data-label="Пользователь"><strong>${esc(u.name)}</strong><div class="task-meta">${esc(u.email)}</div></td><td data-label="Отдел">${esc(u.department || "Без отдела")}</td><td data-label="Роль">${roleNames[u.role]}</td><td data-label="Доступ">${u.active ? "Активен" : "Отключён"}${u.must_change_password ? '<div class="small muted">Нужна смена пароля</div>' : ""}</td><td data-label="Действия"><div class="inline-actions"><button class="quiet" data-action="edit-user" data-id="${u.id}">Изменить</button>${u.id !== state.user.id ? `<button class="quiet" data-action="reset-user-password" data-id="${u.id}">Сбросить пароль</button>` : ""}</div></td></tr>`).join("")}</tbody></table></div>`;
@@ -556,7 +581,7 @@ function editUser(u) {
   );
 }
 function showTemporaryPassword(result) {
-  showDialog(
+  pluginWindow(
     "Временный пароль",
     `<p>Передайте пароль пользователю. Он должен заменить его при входе.</p><label class="temporary-field">Email<input readonly value="${esc(result.email)}"></label><label class="temporary-field">Временный пароль<input readonly value="${esc(result.temporary_password)}" autocomplete="off"></label><p class="small muted">Действует до ${moment(result.expires_at || result.temporary_password_expires_at)}. После закрытия окна пароль нельзя посмотреть повторно.</p>`,
   );
@@ -601,12 +626,27 @@ async function handleAction(button) {
       history.pushState(null, "", "/?task=" + id);
       await openTask(id);
       break;
+    case "open-plugins":
+      await openPlugins(id);
+      break;
+    case "plugin-catalog":
+      await openPluginCatalog();
+      break;
     case "new-task":
       editTask();
       break;
     case "edit-task":
       editTask(state.tasks.find((t) => t.id === id));
       break;
+    case "delete-attachment": {
+      const taskId = state.detail.task.id;
+      confirmDelete(
+        "Открепить файл?",
+        "Файл и его описание будут удалены из задачи.",
+        () => send(`/tasks/${taskId}/attachments/${id}`, "DELETE"),
+      );
+      break;
+    }
     case "delete-task":
       confirmDelete(
         "Удалить задачу?",
@@ -827,6 +867,172 @@ $("#logout").addEventListener("click", async () => {
       "Сервер недоступен. Проверьте подключение к PostgreSQL и перезапустите приложение.";
   }
 })();
+let pluginWindowSerial = 0;
+function pluginWindow(title, content) {
+  const dialog = $("#editor");
+  $("#editor-body").innerHTML =
+    `<div class="dialog-header"><h2>${esc(title)}</h2><button class="icon-button" type="button" data-action="close-editor" aria-label="Закрыть">×</button></div><div class="plugin-window">${content}</div>`;
+  if (!dialog.open) dialog.showModal();
+}
+async function openPluginCatalog() {
+  const version = ++pluginWindowSerial;
+  pluginWindow("Каталог плагинов", '<p class="muted">Загрузка…</p>');
+  try {
+    const { plugins } = await api("/plugins");
+    if (!$("#editor").open || version !== pluginWindowSerial) return;
+    pluginWindow(
+      "Каталог плагинов",
+      `<p class="muted">Доступные расширения приложения. Подключайте их кнопкой «Плагины» в задаче или проекте.</p>${plugins.map((p) => `<section class="plugin-entry"><h3>${esc(p.name)}</h3><p>${esc(p.description)}</p><p class="small muted">Версия ${esc(p.version)}</p></section>`).join("")}`,
+    );
+  } catch (error) {
+    if (version === pluginWindowSerial && $("#editor").open)
+      pluginWindow(
+        "Каталог плагинов",
+        `<p class="form-error">${esc(error.message)}</p>`,
+      );
+  }
+}
+async function openPlugins(taskId) {
+  const version = ++pluginWindowSerial;
+  const target = state.tasks.find((t) => t.id === taskId);
+  pluginWindow("Плагины", '<p class="muted">Загрузка…</p>');
+  try {
+    const { plugins } = await api("/tasks/" + taskId + "/plugins");
+    if (!$("#editor").open || version !== pluginWindowSerial) return;
+    pluginWindow(
+      "Плагины",
+      `<p class="plugin-target">${esc(target?.title)}</p>${isAdmin() ? '<p class="small muted">Подключение действует только для этой записи. Плагины проекта наследуются его задачами.</p>' : ""}${plugins.length ? plugins.map((p) => `<section class="plugin-entry"><div class="plugin-entry-heading"><h3>${esc(p.name)}</h3><span class="status ${p.enabled ? "completed" : "planned"}">${p.enabled ? "Подключён" : "Не подключён"}</span></div><p>${esc(p.description)}</p>${p.inherited ? '<p class="small muted">Подключён в проекте</p>' : p.override !== null ? '<p class="small muted">Индивидуальная настройка</p>' : ""}<div class="plugin-actions">${p.enabled ? p.actions.map((a) => `<button class="primary" data-run-plugin="${esc(p.id)}" data-plugin-action="${esc(a.id)}" data-task-id="${taskId}">${esc(a.label)}</button>`).join("") : ""}${isAdmin() ? `<button class="secondary" data-toggle-plugin="${esc(p.id)}" data-enabled="${!p.enabled}" data-task-id="${taskId}">${p.enabled ? "Отключить" : "Подключить"}</button>${p.project_id && p.override !== null ? `<button class="quiet" data-reset-plugin="${esc(p.id)}" data-task-id="${taskId}">По настройкам проекта</button>` : ""}` : ""}</div></section>`).join("") : '<p class="plugin-empty">Для этой записи пока нет подключённых плагинов. Подключить их может администратор.</p>'}`,
+    );
+  } catch (error) {
+    if (version === pluginWindowSerial && $("#editor").open)
+      pluginWindow(
+        "Плагины",
+        `<p class="form-error">${esc(error.message)}</p>`,
+      );
+  }
+}
+async function runPlugin(button) {
+  button.disabled = true;
+  try {
+    const response = await fetch(
+      `/api/tasks/${button.dataset.taskId}/plugins/${encodeURIComponent(button.dataset.runPlugin)}/actions/${encodeURIComponent(button.dataset.pluginAction)}`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "NoteLib" },
+      },
+    );
+    if (!response.ok) {
+      const data = await response.json();
+      throw new Error(data.error || "Не удалось сформировать отчёт");
+    }
+    const file = await response.blob();
+    const url = URL.createObjectURL(file);
+    const name =
+      response.headers
+        .get("Content-Disposition")
+        ?.match(/filename="?([^";]+)"?/)?.[1] || "report.docx";
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast("Отчёт сформирован");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+document.addEventListener("click", async (event) => {
+  const run = event.target.closest("[data-run-plugin]");
+  if (run) {
+    await runPlugin(run);
+    return;
+  }
+  const button = event.target.closest(
+    "[data-toggle-plugin],[data-reset-plugin]",
+  );
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await send(
+      `/tasks/${button.dataset.taskId}/plugins/${encodeURIComponent(button.dataset.togglePlugin || button.dataset.resetPlugin)}`,
+      "PUT",
+      {
+        enabled: button.dataset.resetPlugin
+          ? null
+          : button.dataset.enabled === "true",
+      },
+    );
+    await openPlugins(Number(button.dataset.taskId));
+  } catch (error) {
+    toast(error.message, true);
+    button.disabled = false;
+  }
+});
+$("#editor").addEventListener("close", () => pluginWindowSerial++);
+function renderAttachments(task, files) {
+  const completed = task.status === "completed";
+  const section = (key, title, explanation) => {
+    const items = files.filter((f) => f.section === key);
+    const mayUpload =
+      !completed &&
+      (key === "official" ? isAdmin() : state.user.role === "employee");
+    return `<section class="attachment-section" aria-labelledby="attachments-${key}"><h3 id="attachments-${key}">${title}</h3><p class="muted small">${explanation}</p><div class="attachment-list">${
+      items.length
+        ? items
+            .map((file) => {
+              const mayDelete =
+                !completed &&
+                (isAdmin() ||
+                  (key === "results" &&
+                    file.uploaded_by === state.user.id &&
+                    state.user.role === "employee"));
+              const download = `/api/tasks/${task.id}/attachments/${file.id}/download`;
+              return `<article class="attachment-item">${file.content_type === "image/png" ? `<a href="${download}" download><img class="attachment-preview" src="${download}?preview=1" alt="${esc(file.filename)}" loading="lazy"></a>` : ""}<div class="attachment-copy"><a class="attachment-name" href="${download}" download>${esc(file.filename)}</a><p class="small muted">${(file.size / 1024 / 1024).toLocaleString("ru", { maximumFractionDigits: 2 })} МБ · ${esc(file.author || "Пользователь удалён")} · ${moment(file.created_at)}</p>${file.description ? `<p class="attachment-description">${esc(file.description)}</p>` : ""}${mayDelete ? `<button class="text-button attachment-remove" data-action="delete-attachment" data-id="${file.id}">Открепить</button>` : ""}</div></article>`;
+            })
+            .join("")
+        : '<p class="attachment-empty">Вложений пока нет.</p>'
+    }</div>${mayUpload ? `<form class="attachment-form" data-attachment-upload data-task-id="${task.id}"><label>Документ или PNG<input type="file" name="file" accept=".doc,.docx,.pdf,.png" required></label><p class="small muted">DOC, DOCX, PDF или PNG. До 10 МБ на файл.</p><label>Краткое описание<input name="description" maxlength="300" placeholder="Необязательно, до 300 символов"></label><p class="form-error" role="alert"></p><button class="secondary" type="submit">${key === "official" ? "Прикрепить основной документ" : "Прикрепить результат"}</button></form>` : ""}</section>`;
+  };
+  return `<div class="section-title"><h2>Документы и результаты</h2></div>${completed ? '<p class="attachment-lock">Задача завершена. Вложения можно просматривать и скачивать; добавление и удаление недоступны.</p>' : ""}<div class="attachment-columns">${section("official", "Основные документы", "Положения, технические задания и другие документы администратора.")}${section("results", "Результаты работы", "Файлы и пояснения, прикреплённые сотрудниками.")}</div>`;
+}
+document.addEventListener("submit", async (event) => {
+  const form = event.target.closest("[data-attachment-upload]");
+  if (!form) return;
+  event.preventDefault();
+  await submitForm(form, async () => {
+    const file = form.elements.file.files[0];
+    if (!file || !file.size) throw new Error("Выберите непустой файл");
+    if (file.size > 10 * 1024 * 1024)
+      throw new Error("Максимальный размер файла — 10 МБ");
+    if (!/\.(doc|docx|pdf|png)$/i.test(file.name))
+      throw new Error("Разрешены только DOC, DOCX, PDF и PNG");
+    const data = new FormData(form);
+    const response = await fetch(
+      "/api/tasks/" + form.dataset.taskId + "/attachments",
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "NoteLib" },
+        body: data,
+      },
+    );
+    const result = await response.json();
+    if (!response.ok) {
+      if (response.status === 401) showLogin();
+      throw new Error(result.error || "Не удалось прикрепить файл");
+    }
+    const scrollY = window.scrollY;
+    await refresh();
+    window.scrollTo({ top: scrollY });
+    toast("Файл прикреплён");
+  });
+});
 let noteGroupPickerVersion = 0;
 async function openNoteGroupPicker(note, button) {
   if (!state.user) return;
@@ -1039,43 +1245,266 @@ document.addEventListener("keydown", (event) => {
   )
     setSidebar(false);
 });
-
-function showDialog(title, content) {
-  const dialog = $("#editor");
-  $("#editor-body").innerHTML =
-    '<div class="dialog-header"><h2>' +
-    esc(title) +
-    '</h2><button class="icon-button" type="button" data-action="close-editor" aria-label="Закрыть">×</button></div><div class="dialog-content">' +
-    content +
-    "</div>";
-  if (!dialog.open) dialog.showModal();
-}
-function renderComments(task, comments) {
+function renderTaskChat(task, messages, hasMore) {
   return (
-    '<section class="task-comments"><h2>Комментарии</h2>' +
-    (comments.length
-      ? comments
-          .map(
-            (c) =>
-              '<article class="comment"><div class="comment-meta"><strong>' +
-              esc(c.author || "Пользователь удалён") +
-              "</strong><time>" +
-              moment(c.created_at) +
-              '</time></div><p class="prose">' +
-              esc(c.body) +
-              "</p>" +
-              (c.deadline
-                ? '<p class="small muted">Срок: ' + date(c.deadline) + "</p>"
-                : "") +
-              "</article>",
-          )
-          .join("")
-      : '<p class="muted">Комментариев пока нет.</p>') +
+    '<section id="task-chat" class="task-chat" aria-labelledby="chat-title" data-task="' +
+    task.id +
+    '">' +
+    '<div class="chat-heading"><div><h2 id="chat-title">Чат задачи</h2><p class="small muted">Сообщения, договорённости и файлы</p></div><span class="chat-sync" role="status">Обновляется автоматически</span></div>' +
+    '<button class="quiet chat-history" type="button" id="chat-history" ' +
+    (hasMore ? "" : "hidden") +
+    ">Загрузить предыдущие сообщения</button>" +
+    '<div id="chat-messages" class="chat-messages" role="log" aria-label="Сообщения задачи" aria-live="polite" aria-relevant="additions"></div>' +
     (canWrite()
-      ? '<form id="comment-form" class="comment-form" data-id="' +
+      ? '<form id="chat-form" class="chat-composer" data-id="' +
         task.id +
-        '"><label>Комментарий<textarea name="body" required maxlength="5000" rows="3"></textarea></label><label>Срок<input type="date" name="deadline"></label><p class="form-error" role="alert"></p><button class="primary" type="submit">Добавить комментарий</button></form>'
-      : "") +
+        '"><label for="chat-text">Сообщение</label><textarea id="chat-text" name="body" maxlength="5000" rows="3" placeholder="Напишите сообщение…"></textarea><div id="chat-file-selection" class="chat-file-selection" hidden><span></span><button class="text-button" type="button" id="chat-remove-file">Убрать файл</button></div><div class="chat-compose-actions"><label class="secondary chat-file-button">Прикрепить файл<input type="file" name="file" id="chat-file" accept=".png,.jpg,.jpeg,.webp,.gif,.docx,.txt"></label><details class="chat-deadline"><summary>Указать срок</summary><label>Срок по сообщению<input type="date" name="deadline"></label></details><button class="primary" type="submit">Отправить</button></div><p class="small muted">Один файл до 10 МБ: PNG, JPEG, WebP, GIF, DOCX или TXT (UTF-8). GIF сохраняется первым кадром. Ctrl+Enter — отправить.</p><p class="form-error" role="alert"></p></form>'
+      : '<p class="read-only">Режим просмотра: сообщения и файлы доступны для чтения.</p>') +
     "</section>"
   );
 }
+function chatMessage(message, taskId) {
+  const own = message.author_id === state.user.id;
+  const files = (message.files || [])
+    .map((file) => {
+      const url =
+        "/api/tasks/" + taskId + "/chat/files/" + file.id + "/download";
+      return (
+        '<div class="chat-file">' +
+        (file.content_type.startsWith("image/")
+          ? '<a href="' +
+            url +
+            '?preview=1" target="_blank" rel="noopener" aria-label="Открыть изображение: ' +
+            esc(file.filename) +
+            '"><img src="' +
+            url +
+            '?preview=1" alt="' +
+            esc(file.filename) +
+            '" loading="lazy"></a>'
+          : "") +
+        '<a class="chat-file-link" href="' +
+        url +
+        '" download>' +
+        esc(file.filename) +
+        "<span>" +
+        Math.max(1, Math.ceil(file.size / 1024)) +
+        " КБ · Скачать</span></a></div>"
+      );
+    })
+    .join("");
+  return (
+    '<article class="chat-message ' +
+    (own ? "is-own" : "") +
+    '" data-message="' +
+    message.id +
+    '"><header><strong>' +
+    esc(message.author || "Пользователь удалён") +
+    '</strong><time datetime="' +
+    esc(message.created_at) +
+    '">' +
+    moment(message.created_at) +
+    "</time></header>" +
+    (message.body ? '<p class="prose">' + esc(message.body) + "</p>" : "") +
+    files +
+    (message.deadline
+      ? '<p class="chat-message-deadline">Срок: ' +
+        date(message.deadline) +
+        "</p>"
+      : "") +
+    "</article>"
+  );
+}
+function paintChat(bottom = false) {
+  const log = $("#chat-messages");
+  if (!log || !state.chat) return;
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 70;
+  const oldHeight = log.scrollHeight,
+    oldTop = log.scrollTop;
+  const existing = new Map(
+    [...log.querySelectorAll("[data-message]")].map((node) => [
+      Number(node.dataset.message),
+      node,
+    ]),
+  );
+  const previousLast = Math.max(0, ...existing.keys());
+  if (!state.chat.messages.length)
+    log.innerHTML =
+      '<p class="chat-empty">Здесь начнётся обсуждение задачи.</p>';
+  else {
+    log.querySelector(".chat-empty")?.remove();
+    let position = log.firstElementChild;
+    for (const message of state.chat.messages) {
+      const markup = chatMessage(message, state.chat.taskId);
+      let node = existing.get(message.id);
+      if (!node || node.chatMarkup !== markup) {
+        const template = document.createElement("template");
+        template.innerHTML = markup;
+        const replacement = template.content.firstElementChild;
+        replacement.chatMarkup = markup;
+        if (!node && previousLast && message.id > previousLast)
+          replacement.classList.add("chat-arrival");
+        if (node) {
+          if (position === node) position = replacement;
+          node.replaceWith(replacement);
+        }
+        node = replacement;
+      }
+      if (node !== position) log.insertBefore(node, position);
+      position = node.nextElementSibling;
+      existing.delete(message.id);
+    }
+    existing.forEach((node) => node.remove());
+  }
+  $("#chat-history").hidden =
+    !state.chat.hasMore || !state.chat.messages.length;
+  state.detail.comments = state.chat.messages;
+  if (bottom || nearBottom) log.scrollTop = log.scrollHeight;
+  else
+    log.scrollTop =
+      oldTop + (bottom === false ? 0 : log.scrollHeight - oldHeight);
+}
+let chatSyncBusy = false;
+async function syncChat(forceBottom = false) {
+  const chat = state.chat,
+    version = state.detailVersion;
+  if (
+    chatSyncBusy ||
+    !state.user ||
+    !chat ||
+    state.selected !== chat.taskId ||
+    !$("#task-chat")
+  )
+    return;
+  chatSyncBusy = true;
+  try {
+    let data,
+      messages = [];
+    let cursor = chat.messages.length ? chat.messages[0].id - 1 : null;
+    do {
+      data = await api(
+        "/tasks/" +
+          chat.taskId +
+          "/chat" +
+          (cursor === null ? "" : "?after=" + cursor),
+      );
+      if (version !== state.detailVersion || state.chat !== chat) return;
+      messages.push(...data.messages);
+      if (cursor === null || !data.has_more || !data.messages.length) break;
+      cursor = data.messages[data.messages.length - 1].id;
+    } while (true);
+    if (!messages.length && chat.messages.length) {
+      data = await api("/tasks/" + chat.taskId + "/chat");
+      if (version !== state.detailVersion || state.chat !== chat) return;
+      messages = data.messages;
+      chat.hasMore = data.has_more;
+    }
+    if (JSON.stringify(messages) !== JSON.stringify(chat.messages)) {
+      chat.messages = messages;
+      paintChat(forceBottom);
+    } else if (forceBottom)
+      $("#chat-messages").scrollTop = $("#chat-messages").scrollHeight;
+    if ($(".chat-sync").textContent !== "Обновляется автоматически")
+      $(".chat-sync").textContent = "Обновляется автоматически";
+  } catch (error) {
+    if (version !== state.detailVersion) return;
+    if (error.status === 404 || error.status === 403) {
+      state.chat = null;
+      document.title = "NoteLib — рабочее пространство";
+      await openTask(chat.taskId);
+    } else if ($(".chat-sync"))
+      $(".chat-sync").textContent = "Нет связи · повторим подключение";
+  } finally {
+    chatSyncBusy = false;
+  }
+}
+setInterval(() => {
+  if (!document.hidden) syncChat().catch(() => {});
+}, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncChat().catch(() => {});
+});
+document.addEventListener("change", (event) => {
+  if (event.target.id !== "chat-file") return;
+  const file = event.target.files[0],
+    selection = $("#chat-file-selection");
+  selection.hidden = !file;
+  if (file)
+    $("span", selection).textContent =
+      file.name + " · " + Math.max(1, Math.ceil(file.size / 1024)) + " КБ";
+});
+document.addEventListener("click", async (event) => {
+  if (event.target.id === "chat-remove-file") {
+    $("#chat-file").value = "";
+    $("#chat-file-selection").hidden = true;
+  }
+  if (event.target.id === "chat-history") {
+    const button = event.target,
+      chat = state.chat,
+      version = state.detailVersion;
+    button.disabled = true;
+    try {
+      const log = $("#chat-messages"),
+        height = log.scrollHeight,
+        top = log.scrollTop;
+      const data = await api(
+        "/tasks/" + chat.taskId + "/chat?before=" + chat.messages[0].id,
+      );
+      if (version !== state.detailVersion || state.chat !== chat) return;
+      chat.messages = [...data.messages, ...chat.messages];
+      chat.hasMore = data.has_more;
+      paintChat();
+      log.scrollTop = top + log.scrollHeight - height;
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (
+    event.target.id === "chat-text" &&
+    event.key === "Enter" &&
+    (event.ctrlKey || event.metaKey)
+  ) {
+    event.preventDefault();
+    $("#chat-form").requestSubmit();
+  }
+});
+document.addEventListener("submit", async (event) => {
+  if (event.target.id !== "chat-form") return;
+  event.preventDefault();
+  const form = event.target;
+  if (form.dataset.sending === "true") return;
+  form.dataset.sending = "true";
+  await submitForm(form, async () => {
+    const file = form.elements.file.files[0],
+      body = form.elements.body.value.trim();
+    if (!body && !file) throw Error("Напишите сообщение или прикрепите файл");
+    if (file && (!file.size || file.size > 10 * 1024 * 1024))
+      throw Error("Выберите непустой файл до 10 МБ");
+    if (file && !/\.(png|jpe?g|webp|gif|docx|txt)$/i.test(file.name))
+      throw Error("Допустимы PNG, JPEG, WebP, GIF, DOCX и TXT");
+    const payload = new FormData();
+    payload.set("body", body);
+    payload.set("deadline", form.elements.deadline.value);
+    if (file) payload.set("file", file);
+    const response = await fetch("/api/tasks/" + form.dataset.id + "/chat", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "NoteLib" },
+      body: payload,
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      if (response.status === 401) showLogin();
+      throw Error(result.error || "Не удалось отправить сообщение");
+    }
+    if (!form.isConnected || state.selected !== Number(form.dataset.id)) return;
+    form.reset();
+    $("#chat-file-selection").hidden = true;
+    await syncChat(true);
+    $("#chat-text")?.focus({ preventScroll: true });
+  });
+  delete form.dataset.sending;
+});
