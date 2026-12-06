@@ -1,4 +1,4 @@
-const { parseUpload } = require("./uploads");
+const { parseUpload } = require("./network-security");
 const multer = require("multer");
 const { rateLimit } = require("express-rate-limit");
 const { validateFile, MAX_FILE_SIZE } = require("./file-validation");

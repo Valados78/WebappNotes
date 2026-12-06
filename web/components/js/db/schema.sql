@@ -139,3 +139,11 @@ CREATE TABLE IF NOT EXISTS chat_attachments (
 );
 CREATE INDEX IF NOT EXISTS attachments_task ON task_attachments(task_id,section,created_at);
 CREATE INDEX IF NOT EXISTS chat_attachments_message ON chat_attachments(message_id);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+ email_hash CHAR(64) PRIMARY KEY,
+ attempts INTEGER NOT NULL CHECK(attempts BETWEEN 1 AND 20),
+ window_start TIMESTAMPTZ NOT NULL,
+ blocked_until TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS login_failures_window ON login_failures(window_start);

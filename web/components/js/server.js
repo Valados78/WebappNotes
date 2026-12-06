@@ -16,15 +16,21 @@ const {
 } = require("./security");
 const { saveTask } = require("./work-items");
 const { visibleTask, taskAccessMiddleware } = require("./task-access");
-const { registerAccountRoutes } = require("./accounts");
-const { registerAttachmentRoutes } = require("./attachments");
-const { registerChatRoutes, listMessages } = require("./task-chat");
 const { registerPluginRoutes } = require("./plugins");
+const { registerAttachmentRoutes } = require("./attachments");
+const { registerAccountRoutes } = require("./accounts");
+const { registerChatRoutes, listMessages } = require("./task-chat");
 const http = require("node:http");
-const network = {
-  port: Number(process.env.PORT) || 3000,
-  host: process.env.HOST || "127.0.0.1",
-};
+const {
+  configuration,
+  requestProtection,
+  safeObject,
+  apiLimits,
+  boundedConcurrency,
+  expensiveWork,
+  loginGuard,
+} = require("./network-security");
+const network = configuration();
 const app = express();
 app.set("query parser", "simple");
 app.set(
@@ -56,25 +62,10 @@ app.use(
     strictTransportSecurity: process.env.NODE_ENV === "production",
   }),
 );
+app.use(requestProtection(network));
+app.use("/api", apiLimits(), boundedConcurrency());
 app.use(express.json({ limit: "64kb", inflate: false, strict: true }));
-app.use("/api", (req, res, next) => {
-  if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-    if (req.get("X-Requested-With") !== "NoteLib")
-      return res.status(403).json({ error: "Недопустимый источник запроса" });
-    const origin = req.get("Origin");
-    const allowed = [
-      "http://localhost:" + network.port,
-      "http://127.0.0.1:" + network.port,
-    ];
-    if (origin && !allowed.includes(origin))
-      return res.status(403).json({ error: "Недопустимый источник запроса" });
-  }
-  if (req.body === undefined) req.body = {};
-  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body))
-    return res.status(400).json({ error: "Ожидается объект JSON" });
-  res.set("Cache-Control", "no-store");
-  next();
-});
+app.use("/api", safeObject);
 const wrap = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -182,12 +173,14 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Слишком много попыток. Попробуйте через 15 минут." },
 });
+const loginProtection = loginGuard(pool);
 app.post(
   "/api/auth/login",
   loginLimiter,
   wrap(async (req, res) => {
     const email = text(req.body.email, "Email", 200).toLowerCase();
     const password = text(req.body.password, "Пароль", 30);
+    await loginProtection.check(email);
     const db = await pool.connect();
     try {
       await db.query("BEGIN");
@@ -211,6 +204,7 @@ app.post(
             new Date(user.temporary_password_expires_at) <= new Date()))
       ) {
         await db.query("ROLLBACK");
+        await loginProtection.failure(email, db);
         throw fail(401, "Неверный email или пароль");
       }
       if (needsRehash(user.password_hash))
@@ -230,6 +224,7 @@ app.post(
         "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES ($1,$2,now()+interval '12 hours')",
         [digest(token), user.id],
       );
+      await loginProtection.success(email, db);
       await db.query("COMMIT");
       delete user.password_hash;
       res
@@ -272,6 +267,7 @@ app.use("/api", (req, res, next) => {
     });
   next();
 });
+app.use("/api", expensiveWork());
 app.use("/api", taskAccessMiddleware(pool, wrap, id));
 registerAccountRoutes(app, {
   pool,
@@ -473,7 +469,7 @@ for (const method of ["patch", "delete"])
   app[method]("/api/comments/:id", (req, res) =>
     res
       .status(403)
-      .json({ error: "Изменение и удаление комментариев недоступны" }),
+      .json({ error: "Изменение и удаление сообщений чата недоступны" }),
   );
 
 async function ownGroup(value, ownerId) {
@@ -705,7 +701,20 @@ let dummyHash;
 async function start() {
   await initialize();
   dummyHash = await hashPassword(randomBytes(24).toString("hex"));
-  const server = http.createServer(app);
+  const server = http.createServer(
+    {
+      maxHeaderSize: 16384,
+      headersTimeout: 10000,
+      requestTimeout: 30000,
+      keepAliveTimeout: 5000,
+      connectionsCheckingInterval: 1000,
+    },
+    app,
+  );
+  server.maxConnections = 100;
+  server.maxRequestsPerSocket = 100;
+  server.maxHeadersCount = 100;
+  server.setTimeout(30000, (socket) => socket.destroy());
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(network.port, network.host, resolve);
@@ -719,6 +728,11 @@ async function start() {
         "DELETE FROM sessions WHERE expires_at<now() OR last_seen_at<now()-interval '30 minutes'",
       )
       .catch(() => console.error("Не удалось очистить сессии"));
+    pool
+      .query(
+        "DELETE FROM login_failures WHERE window_start<now()-interval '24 hours'",
+      )
+      .catch(() => console.error("Не удалось очистить счётчики входа"));
   }, 3600000);
   cleanup.unref();
   for (const signal of ["SIGINT", "SIGTERM"])

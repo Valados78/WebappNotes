@@ -1,4 +1,4 @@
-const { parseUpload, reserveHeavyJob } = require("./uploads");
+const { parseUpload, reserveHeavyJob } = require("./network-security");
 const multer = require("multer");
 const sharp = require("sharp");
 const path = require("node:path");

@@ -1785,6 +1785,20 @@ test("PostgreSQL: авторизация, права и сохранение д�
     },
   );
   await t.test(
+    "сетевые атаки: заголовки, CSRF, SQL-инъекции, сессии и перебор паролей",
+    async () => {
+      await require("./network-attacks")({
+        request,
+        pool,
+        sessions,
+        fixtures,
+        tag,
+        taskData,
+        server,
+      });
+    },
+  );
+  await t.test(
     "удаление задачи каскадно удаляет комментарии; выход отзывает сессию",
     async () => {
       assert.equal((await request("/tasks/" + taskId, "DELETE")).status, 200);
