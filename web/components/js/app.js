@@ -1,4 +1,4 @@
-const API_BASE_URL = 'http://localhost:3000/api';
+const API_BASE_URL = '/api';
 
 function setupNoteModal() {
   const noteForm = document.getElementById('noteForm');
@@ -124,7 +124,7 @@ function setupNoteModal() {
           console.log('Заметка создана:', result);
           
           alert(`Заметка "${noteTitle}" успешно создана!\nДата напоминания: ${reminderDate} ${reminderTime}\n${
-            emailReminder ? `Напоминание будет отправлено на: ${email}` : ''
+            emailReminder ? `Напоминание сохранено для: ${email}` : ''
           }`);
           
           closeModal();

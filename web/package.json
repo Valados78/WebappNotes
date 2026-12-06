@@ -1,24 +1,26 @@
 {
   "name": "web",
   "version": "1.0.0",
-  "description": "NoteLib",
+  "description": "NoteLib — задачи отделов и рабочие заметки",
   "main": "server.js",
   "scripts": {
     "start": "node components/js/server.js",
-    "dev": "nodemon components/js/server.js"
+    "dev": "node --watch --watch-path=components/js components/js/server.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "db:up": "docker compose up -d --wait db",
+    "db:stop": "docker compose stop db",
+    "db:migrate": "node components/js/db/migrate.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "body-parser": "^2.2.2",
-    "cors": "^2.8.5",
+    "dotenv": "^18.0.10",
     "express": "^5.2.1",
-    "nodemailer": "^7.0.12",
-    "uuid": "8.3.2"
+    "pg": "^8.23.1"
   },
-  "devDependencies": {
-    "nodemon": "^3.1.11"
+  "engines": {
+    "node": ">=22"
   }
 }

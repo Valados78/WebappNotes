@@ -1,8 +1,8 @@
-FROM node:18-alpine
-
-WORKDIR /usr/src/app
+FROM node:24-alpine
+WORKDIR /app
 COPY package*.json ./
-RUN npm ci --only=production
-COPY . .
+RUN npm ci --omit=dev
+COPY components ./components
+USER node
 EXPOSE 3000
 CMD ["node", "components/js/server.js"]
